@@ -19,24 +19,28 @@ import tempfile
 import atexit
 import signal
 from pathlib import Path
-import socks                   
-import urllib3.contrib.socks    
+import socks                   # pysocks：HY2 测速 SOCKS5 代理依赖
+import urllib3.contrib.socks    # requests SOCKS 代理底层支持
+
+# ================= 自动降权 (Root Auto-Demotion) =================
 
 def detect_desktop_user():
     """
     检测控制当前 GNOME 桌面会话的原始用户。
     返回用户名，如果无法检测则返回 None。
     """
-    
+    # 方法1: 检查 SUDO_USER (如果是通过 sudo 运行的)
     sudo_user = os.environ.get('SUDO_USER')
     if sudo_user and sudo_user != 'root':
         return sudo_user
-
+    
+    # 方法2: 检查 LOGNAME / USER 环境变量（某些 su 场景）
     for var in ['LOGNAME', 'USER']:
         user = os.environ.get(var)
         if user and user != 'root':
             return user
-
+    
+    # 方法3: 查找 gnome-session / Xorg 进程的所有者
     try:
         result = subprocess.run(
             ['ps', '-eo', 'user,comm'],
@@ -50,11 +54,12 @@ def detect_desktop_user():
                     return user
     except:
         pass
-
+    
+    # 方法4: 检查 DISPLAY 对应的 X 服务器
     display = os.environ.get('DISPLAY', ':0')
     display_num = display.replace(':', '').split('.')[0] or '0'
     try:
-        
+        # 检查 /tmp/.X11-unix/X{n} 的所有者
         x_socket = f'/tmp/.X11-unix/X{display_num}'
         if os.path.exists(x_socket):
             import pwd
@@ -64,7 +69,8 @@ def detect_desktop_user():
                 return user
     except:
         pass
-
+    
+    # 方法5: 检查 /home 下有 .config 目录的用户
     try:
         for entry in os.listdir('/home'):
             home_path = f'/home/{entry}'
@@ -81,11 +87,11 @@ def auto_demotion():
     这个函数必须在程序最开始调用，在任何 Tkinter 初始化之前。
     """
     if os.geteuid() != 0:
-        return  
+        return  # 非 root，无需降权
     
     target_user = detect_desktop_user()
     if not target_user:
-        
+        # 无法检测到桌面用户，打印错误并退出
         print("错误: 以 root 身份运行，但无法检测到桌面用户。", file=sys.stderr)
         print("Error: Running as root, but cannot detect desktop user.", file=sys.stderr)
         print("请使用普通用户运行此程序。", file=sys.stderr)
@@ -93,23 +99,30 @@ def auto_demotion():
     
     print(f"检测到桌面用户: {target_user}")
     print(f"正在以 {target_user} 身份重新启动...")
-
+    
+    # 获取当前 DISPLAY
     display = os.environ.get('DISPLAY', ':0')
-
+    
+    # 1. 允许目标用户访问 X 显示
     subprocess.run(['xhost', f'+SI:localuser:{target_user}'], 
                    stderr=subprocess.DEVNULL, timeout=5)
     subprocess.run(['xhost', '+local:'], 
                    stderr=subprocess.DEVNULL, timeout=5)
-
+    
+    # 2. 确定程序路径
+    # PyInstaller 打包后，sys.executable 是二进制文件本身
+    # 开发时，sys.executable 是 python 解释器
     if getattr(sys, 'frozen', False):
-        
+        # 打包后的二进制
         program = sys.executable
-        program_args = sys.argv[1:]  
+        program_args = sys.argv[1:]  # 传递原始参数
     else:
-        
+        # 开发环境，使用 python3 运行脚本
         program = f"python3 {os.path.abspath(__file__)}"
         program_args = sys.argv[1:]
-
+    
+    # 3. 构建以普通用户身份运行的命令
+    # 设置必要的环境变量并使用 dbus-launch 启动 DBus 会话
     script_dir = os.path.dirname(os.path.abspath(sys.argv[0]))
     args_str = ' '.join(f"'{arg}'" for arg in program_args) if program_args else ''
     
@@ -127,9 +140,11 @@ else
     exec {program} {args_str}
 fi
 """
-
+    
+    # 4. 使用 su 切换用户并执行
     os.execlp('su', 'su', '-', target_user, '-c', inner_cmd)
 
+# ================= 配置与常量 =================
 CURRENT_VERSION = "2.1.4" 
 APP_NAME = "xiexievpn"
 SUB_DOMAIN = "sub.xiexievpn.com"
@@ -138,17 +153,19 @@ API_ENDPOINTS = [
     "https://vvv.xiexievpn.com"
 ]
 
+# Linux 配置路径遵循 XDG 标准: ~/.config/xiexievpn
 CONFIG_DIR = Path.home() / ".config" / APP_NAME
 CONFIG_DIR.mkdir(parents=True, exist_ok=True)
 
-CONFIG_FILE = CONFIG_DIR / "config.json"       
-HY2_CONFIG_FILE = CONFIG_DIR / "hy2_config.json" 
+CONFIG_FILE = CONFIG_DIR / "config.json"       # Xray (VLESS) 配置
+HY2_CONFIG_FILE = CONFIG_DIR / "hy2_config.json" # Hysteria2 配置
 UUID_FILE = CONFIG_DIR / "uuid.txt"
 AUTOSTART_FILE = CONFIG_DIR / "autostart_state.txt"
-AUTO_LOGIN_FILE = CONFIG_DIR / "auto_login.txt"  
+AUTO_LOGIN_FILE = CONFIG_DIR / "auto_login.txt"  # 标记是否自动登录
 XRAY_BIN = CONFIG_DIR / "xray"
 HY2_BIN = CONFIG_DIR / "hysteria"
 
+# 区域代码映射
 REGION_TO_FLAG = {
     "us-west-2": "us", "ap-northeast-2": "jp", "ap-northeast-1": "jj",
     "ap-southeast-1": "si", "ap-southeast-2": "au", "ap-south-1": "in",
@@ -156,6 +173,7 @@ REGION_TO_FLAG = {
     "eu-west-2": "ki", "eu-west-3": "fr", "eu-north-1": "sw"
 }
 
+# 全局状态
 proxy_state = 0            
 pending_autostart = False
 current_region = None
@@ -163,23 +181,27 @@ current_uuid = None
 current_protocol = None     # 当前使用的协议: "vless" / "hy2"
 window = None
 config_ready = False
-proxy_process = None        
+proxy_process = None        # 统一的代理进程引用 (Xray 或 Hysteria)
 lock_file_handle = None
 region_label = None
-protocol_label = None       
+protocol_label = None       # UI: 显示当前协议和延迟
 
+# UDP 阻断惩罚降级机制
 penalized_protocol = None
 penalty_until = 0
-current_node_url = None  
-is_updating = False      
+current_node_url = None  # 防死循环：记录当前运行的节点 URL
+is_updating = False      # 防止重复触发更新弹窗
 _cleanup_lock = threading.RLock()
 _shutdown_cleanup_done = False
 
+# 尝试引入 Pillow 处理图标
 try:
     from PIL import Image, ImageTk
     PIL_AVAILABLE = True
 except ImportError:
     PIL_AVAILABLE = False
+
+# ================= 基础工具 =================
 
 def resource_path(relative_path):
     """资源路径处理 (适配 PyInstaller)"""
@@ -189,6 +211,7 @@ def resource_path(relative_path):
         base_path = os.path.dirname(os.path.abspath(__file__))
     return os.path.join(base_path, relative_path)
 
+# 加载语言包
 lang_data = {}
 def load_language():
     global lang_data
@@ -203,6 +226,7 @@ def load_language():
     except:
         lang_data = {"app_title": "Xiexie VPN", "messages": {}}
 
+    # 确保协议相关文本存在（兼容未更新的 languages.json）
     if "protocol_label" not in lang_data:
         lang_data["protocol_label"] = "Protocol"
     msgs = lang_data.get("messages", {})
@@ -236,19 +260,22 @@ def check_environment():
     """
     errors = []
     warnings = []
-
+    
+    # 1. 检查 DISPLAY 环境变量（图形会话）
     display = os.environ.get('DISPLAY')
     if not display:
         errors.append(get_message("err_no_display"))
-
+    
+    # 2. 检查 DBUS_SESSION_BUS_ADDRESS（gsettings 依赖，改为警告而非致命错误）
     dbus_addr = os.environ.get('DBUS_SESSION_BUS_ADDRESS')
     if not dbus_addr:
-        
+        # 尝试从文件恢复（某些桌面环境可能未正确导出）
         dbus_files = glob.glob(str(Path.home() / ".dbus" / "session-bus" / "*"))
         if not dbus_files:
-            
+            # 改为警告，程序仍可运行（Xray 代理可用，但系统代理设置可能不生效）
             warnings.append(get_message("warn_no_dbus"))
-
+    
+    # 3. 检查桌面环境类型（警告，非致命）
     desktop = os.environ.get('XDG_CURRENT_DESKTOP', '').lower()
     session = os.environ.get('DESKTOP_SESSION', '').lower()
     
@@ -257,9 +284,10 @@ def check_environment():
     if not gnome_like:
         desktop_name = desktop or session or 'Unknown'
         warnings.append(get_message("warn_non_gnome").replace("{desktop}", desktop_name))
-
+    
+    # 显示错误（致命）
     if errors:
-        
+        # 尝试用 Tkinter 显示，如果失败则用 stderr
         try:
             import tkinter as tk
             from tkinter import messagebox
@@ -274,7 +302,8 @@ def check_environment():
             for e in errors:
                 print(e, file=sys.stderr)
         sys.exit(1)
-
+    
+    # 显示警告（非致命，继续运行）
     if warnings:
         try:
             import tkinter as tk
@@ -286,6 +315,8 @@ def check_environment():
         except:
             for w in warnings:
                 print(f"[Warning] {w}", file=sys.stderr)
+
+# ================= 核心：系统代理设置 (Ubuntu 24.04 优化) =================
 
 def _gsettings_get(schema, key):
     try:
@@ -344,20 +375,23 @@ def set_linux_proxy(enable, host="127.0.0.1", port="1080", socks_port="10809", o
     
     try:
         if enable:
-            
+            # 1. 设置忽略主机 (非常重要，否则本地服务会挂)
             subprocess.run(["gsettings", "set", "org.gnome.system.proxy", "ignore-hosts", "['localhost', '127.0.0.0/8', '::1']"], env=env)
-
+            
+            # 2. 设置 HTTP/HTTPS
             subprocess.run(["gsettings", "set", "org.gnome.system.proxy.http", "host", host], env=env)
             subprocess.run(["gsettings", "set", "org.gnome.system.proxy.http", "port", str(port)], env=env)
             subprocess.run(["gsettings", "set", "org.gnome.system.proxy.https", "host", host], env=env)
             subprocess.run(["gsettings", "set", "org.gnome.system.proxy.https", "port", str(port)], env=env)
-
+            
+            # 3. 设置 SOCKS (关键修复：Ubuntu 24.04 很多应用依赖这个)
             subprocess.run(["gsettings", "set", "org.gnome.system.proxy.socks", "host", host], env=env)
             subprocess.run(["gsettings", "set", "org.gnome.system.proxy.socks", "port", str(socks_port)], env=env)
-
+            
+            # 4. 最后启用手动模式
             subprocess.run(["gsettings", "set", "org.gnome.system.proxy", "mode", "manual"], env=env)
         else:
-            
+            # 关闭代理（按需模式仅清理本客户端代理，不误伤用户自有代理）
             if only_if_ours and not has_linux_proxy_residue(host=host, port=port, socks_port=socks_port):
                 return
             subprocess.run(["gsettings", "set", "org.gnome.system.proxy", "mode", "none"], env=env)
@@ -365,17 +399,21 @@ def set_linux_proxy(enable, host="127.0.0.1", port="1080", socks_port="10809", o
     except Exception as e:
         print(f"Proxy Error: {e}")
 
+# ================= 代理核心进程管理 (多协议) =================
+
 def ensure_xray_binary():
     """确保 xray 存在并有执行权限"""
     src = resource_path("xray")
     if not XRAY_BIN.exists() or (os.path.exists(src) and os.stat(src).st_size != XRAY_BIN.stat().st_size):
         try: shutil.copy(src, XRAY_BIN)
         except: pass
-
+    
+    # 强制赋予 +x 权限 (解决 Permission denied 问题)
     if XRAY_BIN.exists():
         st = os.stat(XRAY_BIN)
         os.chmod(XRAY_BIN, st.st_mode | stat.S_IEXEC)
-
+        
+    # 确保 dat 文件存在
     for dat in ["geoip.dat", "geosite.dat"]:
         dat_src = resource_path(dat)
         dat_dst = CONFIG_DIR / dat
@@ -421,7 +459,7 @@ def manage_proxy_process(action, ready_port=1080, timeout=8.0):
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL
                 )
-            
+            # 循环探测本地监听端口就绪，并确认进程未提前崩溃
             deadline = time.time() + timeout
             ready = False
             while time.time() < deadline:
@@ -459,7 +497,7 @@ def manage_proxy_process(action, ready_port=1080, timeout=8.0):
             except Exception:
                 pass
             proxy_process = None
-        
+        # 严格按本客户端全路径杀掉残留进程，不误伤宿主机其他服务
         subprocess.run(["pkill", "-f", str(XRAY_BIN)], stderr=subprocess.DEVNULL)
         subprocess.run(["pkill", "-f", str(HY2_BIN)], stderr=subprocess.DEVNULL)
         # 关键：给内核时间回收端口，避免 "Address already in use"
@@ -510,6 +548,8 @@ def register_exit_handlers():
                 signal.signal(sig, _signal_exit_handler)
             except Exception:
                 pass
+
+# ================= 自动更新逻辑 =================
 
 def compare_versions(v1, v2):
     try:
@@ -870,6 +910,8 @@ def perform_update(download_url=None):
         is_updating = False
         messagebox.showerror("Update Error", str(e))
 
+# ================= 核心：多协议测速与配置生成引擎 =================
+
 def test_tcp_ping(host, port=443):
     """对目标 host:443 发起 TCP 握手测延迟（ms）。
     统一测 443 端口评估物理链路，因为 HY2 是纯 UDP 协议，直接 TCP 测其端口会 Connection Refused。
@@ -967,7 +1009,8 @@ def extract_region_from_link(link):
 def speed_test_nodes(links_text):
     """解析链接文本，并行 TCP Ping 测速，返回最优节点"""
     nodes = []
-
+    
+    # 兼容 Base64 编码的订阅内容
     if "://" not in links_text:
         try:
             links_text = safe_b64decode(links_text)
@@ -985,7 +1028,7 @@ def speed_test_nodes(links_text):
                 host = host_parts[0]
                 port = int(host_parts[1]) if len(host_parts) > 1 else 443
                 node_info = {"protocol": protocol, "url": line, "host": host, "port": port}
-                
+                # HY2 节点：额外解析 uuid 和 sni 供 URL Test 临时配置使用
                 if protocol == "hy2":
                     node_info["uuid"] = main_part.split("@")[0]
                     query_part = main_part.split("?")[1].split("#")[0] if "?" in main_part else ""
@@ -999,12 +1042,12 @@ def speed_test_nodes(links_text):
 
     def test_node(node):
         if node["protocol"] == "hy2":
-            node["ping"] = test_hy2_url_test(node)  
+            node["ping"] = test_hy2_url_test(node)  # HY2 用真代理 URL Test
         else:
             tcp_ping = test_tcp_ping(node["host"], 443)
-            
+            # 补偿：TCP 是 1 个 RTT，完整 HTTPS 代理请求约需 3 个 RTT + 100ms 处理损耗
             node["ping"] = tcp_ping * 3 + 100 if tcp_ping != float('inf') else float('inf')
-        
+        # UDP 阻断惩罚：如果协议被 Watchdog 判定过阻断，人为增加 5000ms 延迟迫使其降级
         if penalized_protocol == node["protocol"] and time.time() < penalty_until:
             if node["ping"] != float('inf'):
                 node["ping"] += 5000
@@ -1015,7 +1058,7 @@ def speed_test_nodes(links_text):
         
     valid = [r for r in results if r["ping"] != float('inf')]
     if not valid:
-        
+        # 兜底：如果 TCP 全面阻断，盲选第一个节点
         nodes[0]["ping"] = float('inf')
         return nodes[0]
         
@@ -1113,6 +1156,7 @@ def parse_and_write_config_async(links_text, callback=None, force_restart=False)
                 window.after(0, lambda: callback(False))
             return
 
+        # 防死循环：如果最优节点和当前运行的一模一样且非强制重启，不重复暴力重启内核
         if not force_restart and best_node["url"] == current_node_url and config_ready:
             selected_region = extract_region_from_link(best_node["url"])
             if selected_region:
@@ -1131,7 +1175,7 @@ def parse_and_write_config_async(links_text, callback=None, force_restart=False)
         if success:
             current_protocol = best_node["protocol"]
             config_ready = True
-            current_node_url = best_node["url"]  
+            current_node_url = best_node["url"]  # 记录当前节点
             selected_region = extract_region_from_link(best_node["url"])
             if selected_region:
                 current_region = selected_region
@@ -1141,7 +1185,7 @@ def parse_and_write_config_async(links_text, callback=None, force_restart=False)
                 if protocol_label:
                     p_text = "VLESS ⚡" if current_protocol == "vless" else "HY2 🚀"
                     ping_text = f"{int(best_node['ping'])}ms" if best_node['ping'] != float('inf') else "Blind"
-                    
+                    # 显示降级状态
                     if penalized_protocol and time.time() < penalty_until and current_protocol != penalized_protocol:
                         p_text += " (↓ fallback)"
                     protocol_label.config(text=f"{get_text('protocol_label')}: {p_text} ({ping_text})", fg="green")
@@ -1153,7 +1197,7 @@ def parse_and_write_config_async(links_text, callback=None, force_restart=False)
                     pending_autostart = False
                     set_general_proxy()
                 elif proxy_state == 1:
-                    
+                    # 代理开启状态下静默重载进程，启动失败则回滚系统代理防止断网
                     manage_proxy_process("stop")
                     if not manage_proxy_process("start"):
                         set_linux_proxy(False, only_if_ours=True)
@@ -1176,10 +1220,12 @@ def parse_and_write_config_async(links_text, callback=None, force_restart=False)
                 
     threading.Thread(target=task, daemon=True).start()
 
+# ================= 业务逻辑 =================
+
 def update_region_display(zone):
     if window and region_label:
         flag = REGION_TO_FLAG.get(zone, zone)
-        
+        # 获取语言包中的地区名
         reg_name = get_message(f"region_{flag}")
         if not reg_name or reg_name == f"region_{flag}":
              reg_name = zone
@@ -1240,7 +1286,8 @@ def fetch_subscription(uuid, from_watchdog=False):
         links_text = ""
         prev_region = current_region
         region_changed = False
-
+        
+        # 通道 1：Cloudflare Worker 订阅
         try:
             with create_direct_session() as session:
                 resp = session.get(
@@ -1252,7 +1299,8 @@ def fetch_subscription(uuid, from_watchdog=False):
                 links_text = resp.text.strip()
         except Exception:
             pass
-
+        
+        # 通道 2：原生 /getuserinfo 兜底（双域名容灾）
         try:
             response = post_api_with_failover("/getuserinfo", {"code": uuid}, timeouts=(7, 10))
             if response.status_code == 200:
@@ -1270,7 +1318,8 @@ def fetch_subscription(uuid, from_watchdog=False):
                 
                 if not links_text and v2rayurl:
                     links_text = v2rayurl
-
+                
+                # 新用户：无配置也无区域，需先 adduser
                 if not v2rayurl and not zone:
                     try:
                         post_api_with_failover(
@@ -1284,7 +1333,8 @@ def fetch_subscription(uuid, from_watchdog=False):
                     if window:
                         window.after(3000, lambda: fetch_subscription(uuid, from_watchdog=from_watchdog))
                     return
-
+                
+                # 有区域但无链接：等待 VM 创建完成
                 if not v2rayurl and zone:
                     if window:
                         window.after(3000, lambda: fetch_subscription(uuid, from_watchdog=from_watchdog))
@@ -1299,16 +1349,18 @@ def fetch_subscription(uuid, from_watchdog=False):
                     penalty_until = 0
                 else:
                     penalized_protocol = current_protocol
-                    penalty_until = time.time() + 300  
+                    penalty_until = time.time() + 300  # 惩罚 5 分钟
                     if protocol_label and window:
                         window.after(0, lambda: protocol_label.config(text=get_message("degrading"), fg="red"))
             parse_and_write_config_async(links_text, force_restart=from_watchdog)
         else:
-            
+            # 都失败了，继续轮询
             if window:
                 window.after(3000, lambda: fetch_subscription(uuid, from_watchdog=from_watchdog))
                 
     threading.Thread(target=task, daemon=True).start()
+
+# ================= 自愈机制 (Watchdog) =================
 
 def connection_watchdog(uuid):
     """带协议惩罚降级的连接看门狗（极速复查版）"""
@@ -1316,7 +1368,7 @@ def connection_watchdog(uuid):
     while True:
         time.sleep(10)
         if proxy_state == 1:
-            
+            # 1. 检查代理是否通
             try:
                 proxies = {'http': 'http://127.0.0.1:1080', 'https': 'http://127.0.0.1:1080'}
                 with create_direct_session() as session:
@@ -1324,7 +1376,8 @@ def connection_watchdog(uuid):
                         continue
             except Exception:
                 pass
-
+            
+            # 不再死等累计 fail_count，立即 1.5 秒快速复查
             time.sleep(1.5)
             try:
                 proxies = {'http': 'http://127.0.0.1:1080', 'https': 'http://127.0.0.1:1080'}
@@ -1333,21 +1386,25 @@ def connection_watchdog(uuid):
                         continue
             except Exception:
                 pass
-
+            
+            # 确认断线，检查本地网络
             try:
                 with create_direct_session() as session:
                     session.get("https://www.baidu.com", proxies={"http": None, "https": None}, timeout=5)
-                
+                # 本地有网，代理挂了
                 print("Watchdog: Proxy down, refreshing config...")
 
+                # 由 fetch_subscription 根据“是否换区”决定是否惩罚当前协议
                 fetch_subscription(uuid, from_watchdog=True)
-                time.sleep(15)  
+                time.sleep(15)  # 正在降级换线，暂停监控 15 秒
             except Exception:
                 pass
 
+# ================= UI 功能 =================
+
 def set_general_proxy():
     global proxy_state
-    
+    # 检查对应协议的配置文件是否存在
     config_exists = False
     if current_protocol == "hy2":
         config_exists = HY2_CONFIG_FILE.exists()
@@ -1395,6 +1452,8 @@ def on_closing():
     window.destroy()
     sys.exit(0)
 
+# ================= 辅助 UI =================
+
 def create_context_menu(widget):
     """创建右键菜单"""
     menu = Menu(widget, tearoff=0)
@@ -1404,18 +1463,22 @@ def create_context_menu(widget):
     
     def popup(e):
         menu.post(e.x_root, e.y_root)
-
-    widget.bind("<Button-3>", popup)
     
+    # Linux 使用 Button-3
+    widget.bind("<Button-3>", popup)
+    # 绑定 Ctrl+V, Ctrl+A
     widget.bind("<Control-v>", lambda e: widget.event_generate("<<Paste>>"))
     widget.bind("<Control-a>", lambda e: widget.select_range(0, 'end'))
+
+# ================= 窗口逻辑 =================
 
 def show_main_window(uuid):
     global window, btn_general_proxy, btn_close_proxy, chk_autostart, region_label, protocol_label
     window = tk.Tk()
     window.title(get_text("app_title"))
     window.geometry("420x420")
-
+    
+    # 图标处理
     try:
         if PIL_AVAILABLE:
             ico_path = resource_path("favicon.ico")
@@ -1438,12 +1501,15 @@ def show_main_window(uuid):
         with open(AUTOSTART_FILE, "r") as f: chk_autostart.set(f.read().strip() == "1")
     tk.Checkbutton(window, text=get_text("autostart"), variable=chk_autostart, command=toggle_autostart).pack(pady=10)
 
+    # 协议状态显示
     protocol_label = tk.Label(window, text=get_message("speed_testing"), fg="orange")
     protocol_label.pack(pady=5)
 
+    # 区域显示
     region_label = tk.Label(window, text=f"{get_message('current_region')}: ...", fg="gray")
     region_label.pack(side="bottom", pady=15)
 
+    # 使用双通道订阅拉取（Worker + getuserinfo）
     fetch_subscription(uuid)
     threading.Thread(target=update_checker, daemon=True).start()
     threading.Thread(target=connection_watchdog, args=(uuid,), daemon=True).start()
@@ -1455,11 +1521,11 @@ def show_main_window(uuid):
     window.mainloop()
 
 if __name__ == "__main__":
-    auto_demotion()  
+    auto_demotion()  # 如果以 root 运行，自动降权到桌面用户
     check_single_instance()
     register_exit_handlers()
-    load_language()  
-    check_environment()  
+    load_language()  # 先加载语言包，以便环境检查能使用国际化文本
+    check_environment()  # 验证运行环境（桌面会话、DBus）
     ensure_clean_network_before_login()
     
     login_window = tk.Tk()
@@ -1477,20 +1543,22 @@ if __name__ == "__main__":
     tk.Label(login_window, text=get_text("login_prompt")).pack(pady=10)
     entry_uuid = tk.Entry(login_window)
     entry_uuid.pack(pady=5)
-
+    
+    # 绑定右键菜单
     create_context_menu(entry_uuid)
     
     saved_uuid = ""
     if UUID_FILE.exists():
         with open(UUID_FILE, "r") as f: saved_uuid = f.read().strip()
         entry_uuid.insert(0, saved_uuid)
-
+    
+    # 检查是否启用了自动登录
     auto_login_enabled = AUTO_LOGIN_FILE.exists()
     
     def do_login():
         u = entry_uuid.get().strip()
         if len(u) > 5:
-            
+            # 增加服务端校验，拒绝无效的随机码（双通道容灾）
             try:
                 response = post_api_with_failover("/login", {"code": u}, timeouts=(6, 8))
                 if response.status_code == 200:
@@ -1510,10 +1578,11 @@ if __name__ == "__main__":
         else:
             messagebox.showerror("Error", get_message("invalid_code"))
 
-    chk_remember = tk.BooleanVar(value=auto_login_enabled)  
+    chk_remember = tk.BooleanVar(value=auto_login_enabled)  # 默认与之前的设置一致
     tk.Checkbutton(login_window, text=get_text("auto_login"), variable=chk_remember).pack()
     tk.Button(login_window, text=get_text("login_button"), command=do_login).pack(pady=10)
 
+    # 如果已启用自动登录且已有保存的 UUID，先走 /login 校验（通过才进主界面，403过期或断网则停留在登录窗）
     if auto_login_enabled and len(saved_uuid) > 5:
         do_login()
 

@@ -19,10 +19,21 @@ wheels/
 .installed.cfg
 *.egg
 MANIFEST
-.env
 .venv
 env/
 venv/
 ENV/
 env.bak/
 venv.bak/
+.DS_Store
+
+# Secrets & local debug/junk exclusions
+*.jks
+*.keystore
+*.p12
+firebase-debug.log
+bug.txt
+speedtest_all_source.md
+run_as_zfz.sh
+.env
+.env.*
