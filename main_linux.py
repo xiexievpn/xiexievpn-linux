@@ -1,6 +1,16 @@
-import tkinter as tk
-from tkinter import messagebox, Menu, ttk
+try:
+    import tkinter as tk
+    from tkinter import messagebox, Menu, ttk
+except ImportError:
+    tk = None
+    messagebox = None
+    Menu = None
+    ttk = None
 import subprocess, os, sys
+import hashlib
+import hmac
+import re
+import shlex
 import requests
 from requests.adapters import HTTPAdapter
 import json
@@ -19,10 +29,64 @@ import tempfile
 import atexit
 import signal
 from pathlib import Path
-import socks                   # pysocks：HY2 测速 SOCKS5 代理依赖
-import urllib3.contrib.socks    # requests SOCKS 代理底层支持
+try:
+    import socks                   # pysocks：HY2 测速 SOCKS5 代理依赖
+    import urllib3.contrib.socks    # requests SOCKS 代理底层支持
+except ImportError:
+    socks = None
+
+VALID_LINUX_USERNAME_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+ALLOWED_UPDATE_HOSTS = frozenset({
+    "xiexievpn.com",
+    "www.xiexievpn.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+})
+ALLOWED_GITHUB_OWNER = "xiexievpn"
+SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 # ================= 自动降权 (Root Auto-Demotion) =================
+
+def is_valid_linux_username(username):
+    """验证目标桌面用户名符合安全 POSIX 用户名规范且非 root。"""
+    if not isinstance(username, str) or not username or username == "root":
+        return False
+    return bool(VALID_LINUX_USERNAME_RE.fullmatch(username))
+
+
+def build_demotion_command(target_user, display, script_dir, program_argv, home_dir=None):
+    """构造参数安全转义的降权启动命令 (argv 形式，所有参数经 shlex.quote 严格转义)。"""
+    if not is_valid_linux_username(target_user):
+        raise ValueError(f"Unsafe target desktop username: {target_user!r}")
+    if not program_argv or not isinstance(program_argv, (list, tuple)):
+        raise ValueError("program_argv must be a non-empty list")
+
+    resolved_home = home_dir
+    if not resolved_home:
+        try:
+            import pwd
+            resolved_home = pwd.getpwnam(target_user).pw_dir
+        except Exception:
+            resolved_home = f"/home/{target_user}"
+
+    safe_display = display if isinstance(display, str) and display else ":0"
+    quoted_cmd = " ".join(shlex.quote(str(arg)) for arg in program_argv)
+    inner_cmd = "\n".join([
+        f"export DISPLAY={shlex.quote(safe_display)}",
+        "export XDG_CURRENT_DESKTOP='GNOME'",
+        "export XDG_SESSION_TYPE='x11'",
+        f"export HOME={shlex.quote(str(resolved_home))}",
+        f"cd -- {shlex.quote(str(script_dir))}",
+        "if command -v dbus-launch >/dev/null 2>&1; then",
+        f"    exec dbus-launch --exit-with-session {quoted_cmd}",
+        "elif command -v dbus-run-session >/dev/null 2>&1; then",
+        f"    exec dbus-run-session -- {quoted_cmd}",
+        "else",
+        f"    exec {quoted_cmd}",
+        "fi",
+    ])
+    return ["su", "-", target_user, "-s", "/bin/sh", "-c", inner_cmd]
+
 
 def detect_desktop_user():
     """
@@ -31,15 +95,15 @@ def detect_desktop_user():
     """
     # 方法1: 检查 SUDO_USER (如果是通过 sudo 运行的)
     sudo_user = os.environ.get('SUDO_USER')
-    if sudo_user and sudo_user != 'root':
+    if is_valid_linux_username(sudo_user):
         return sudo_user
-    
+
     # 方法2: 检查 LOGNAME / USER 环境变量（某些 su 场景）
     for var in ['LOGNAME', 'USER']:
         user = os.environ.get(var)
-        if user and user != 'root':
+        if is_valid_linux_username(user):
             return user
-    
+
     # 方法3: 查找 gnome-session / Xorg 进程的所有者
     try:
         result = subprocess.run(
@@ -50,11 +114,11 @@ def detect_desktop_user():
             parts = line.split()
             if len(parts) >= 2:
                 user, comm = parts[0], parts[1]
-                if user != 'root' and comm in ('gnome-session', 'gnome-shell', 'Xorg', 'Xwayland'):
+                if is_valid_linux_username(user) and comm in ('gnome-session', 'gnome-shell', 'Xorg', 'Xwayland'):
                     return user
-    except:
+    except Exception:
         pass
-    
+
     # 方法4: 检查 DISPLAY 对应的 X 服务器
     display = os.environ.get('DISPLAY', ':0')
     display_num = display.replace(':', '').split('.')[0] or '0'
@@ -65,20 +129,20 @@ def detect_desktop_user():
             import pwd
             uid = os.stat(x_socket).st_uid
             user = pwd.getpwuid(uid).pw_name
-            if user != 'root':
+            if is_valid_linux_username(user):
                 return user
-    except:
+    except Exception:
         pass
-    
+
     # 方法5: 检查 /home 下有 .config 目录的用户
     try:
         for entry in os.listdir('/home'):
             home_path = f'/home/{entry}'
-            if os.path.isdir(home_path) and os.path.isdir(f'{home_path}/.config'):
+            if is_valid_linux_username(entry) and os.path.isdir(home_path) and os.path.isdir(f'{home_path}/.config'):
                 return entry
-    except:
+    except Exception:
         pass
-    
+
     return None
 
 def auto_demotion():
@@ -88,64 +152,50 @@ def auto_demotion():
     """
     if os.geteuid() != 0:
         return  # 非 root，无需降权
-    
+
     target_user = detect_desktop_user()
-    if not target_user:
+    if not target_user or not is_valid_linux_username(target_user):
         # 无法检测到桌面用户，打印错误并退出
         print("错误: 以 root 身份运行，但无法检测到桌面用户。", file=sys.stderr)
         print("Error: Running as root, but cannot detect desktop user.", file=sys.stderr)
         print("请使用普通用户运行此程序。", file=sys.stderr)
         sys.exit(1)
-    
+
     print(f"检测到桌面用户: {target_user}")
     print(f"正在以 {target_user} 身份重新启动...")
-    
+
     # 获取当前 DISPLAY
     display = os.environ.get('DISPLAY', ':0')
-    
-    # 1. 允许目标用户访问 X 显示
-    subprocess.run(['xhost', f'+SI:localuser:{target_user}'], 
-                   stderr=subprocess.DEVNULL, timeout=5)
-    subprocess.run(['xhost', '+local:'], 
-                   stderr=subprocess.DEVNULL, timeout=5)
-    
-    # 2. 确定程序路径
-    # PyInstaller 打包后，sys.executable 是二进制文件本身
-    # 开发时，sys.executable 是 python 解释器
+
+    # 1. 仅向目标桌面用户授予最小权限 X11 访问（禁止全局放宽权限）
+    try:
+        subprocess.run(
+            ['xhost', f'+SI:localuser:{target_user}'],
+            stderr=subprocess.DEVNULL,
+            timeout=5
+        )
+    except Exception:
+        pass
+
+    # 2. 确定程序 argv 列表（避免未转义字符串拼接）
     if getattr(sys, 'frozen', False):
-        # 打包后的二进制
-        program = sys.executable
-        program_args = sys.argv[1:]  # 传递原始参数
+        program_argv = [os.path.realpath(sys.executable)] + list(sys.argv[1:])
     else:
-        # 开发环境，使用 python3 运行脚本
-        program = f"python3 {os.path.abspath(__file__)}"
-        program_args = sys.argv[1:]
-    
-    # 3. 构建以普通用户身份运行的命令
-    # 设置必要的环境变量并使用 dbus-launch 启动 DBus 会话
+        python_exe = sys.executable or 'python3'
+        program_argv = [python_exe, os.path.abspath(__file__)] + list(sys.argv[1:])
+
+    # 3. 构造严格转义的 su 命令并以 argv 方式执行
     script_dir = os.path.dirname(os.path.abspath(sys.argv[0]))
-    args_str = ' '.join(f"'{arg}'" for arg in program_args) if program_args else ''
-    
-    inner_cmd = f"""
-export DISPLAY='{display}'
-export XDG_CURRENT_DESKTOP='GNOME'
-export XDG_SESSION_TYPE='x11'
-export HOME='/home/{target_user}'
-cd '{script_dir}'
-if command -v dbus-launch &> /dev/null; then
-    exec dbus-launch --exit-with-session {program} {args_str}
-elif command -v dbus-run-session &> /dev/null; then
-    exec dbus-run-session -- {program} {args_str}
-else
-    exec {program} {args_str}
-fi
-"""
-    
-    # 4. 使用 su 切换用户并执行
-    os.execlp('su', 'su', '-', target_user, '-c', inner_cmd)
+    su_argv = build_demotion_command(
+        target_user=target_user,
+        display=display,
+        script_dir=script_dir,
+        program_argv=program_argv,
+    )
+    os.execvp(su_argv[0], su_argv)
 
 # ================= 配置与常量 =================
-CURRENT_VERSION = "2.1.4" 
+CURRENT_VERSION = "2.1.5" 
 APP_NAME = "xiexievpn"
 SUB_DOMAIN = "sub.xiexievpn.com"
 API_ENDPOINTS = [
@@ -211,6 +261,13 @@ def resource_path(relative_path):
         base_path = os.path.dirname(os.path.abspath(__file__))
     return os.path.join(base_path, relative_path)
 
+def get_system_language():
+    lang_env = os.environ.get('LANG', 'en_US')
+    if any(tag in lang_env for tag in ('zh_CN', 'zh_SG', 'zh_TW', 'zh_HK')) or lang_env.startswith('zh'):
+        return 'zh'
+    return 'en'
+
+
 # 加载语言包
 lang_data = {}
 def load_language():
@@ -218,24 +275,35 @@ def load_language():
     try:
         with open(resource_path("languages.json"), "r", encoding="utf-8") as f:
             languages = json.load(f)
-        lang_env = os.environ.get('LANG', 'en_US')
-        if 'zh_CN' in lang_env or 'zh_SG' in lang_env:
+        if get_system_language() == 'zh':
             lang_data = languages.get('zh', languages['en'])
         else:
             lang_data = languages.get('en', languages['en'])
-    except:
+    except Exception:
         lang_data = {"app_title": "Xiexie VPN", "messages": {}}
 
-    # 确保协议相关文本存在（兼容未更新的 languages.json）
+    # 确保协议及安全更新相关文本存在（兼容未更新的 languages.json）
     if "protocol_label" not in lang_data:
         lang_data["protocol_label"] = "Protocol"
     msgs = lang_data.get("messages", {})
-    if "speed_testing" not in msgs:
-        msgs["speed_testing"] = "Speed testing..."
-    if "speed_test_failed" not in msgs:
-        msgs["speed_test_failed"] = "Speed test failed"
-    if "degrading" not in msgs:
-        msgs["degrading"] = "Network blocked, smart fallback..."
+    default_msgs = {
+        "speed_testing": "Speed testing...",
+        "speed_test_failed": "Speed test failed",
+        "degrading": "Network blocked, smart fallback...",
+        "update_available": "Update Available",
+        "update_required": "Update Required",
+        "force_update_msg": "An important update is required to continue.\nClick Yes to download, verify, and install now, or No to exit.",
+        "optional_update_msg": "A new version is available. Download and verify it now?",
+        "updating": "Downloading and verifying update...",
+        "download_failed": "Update download or integrity check failed",
+        "update_blocked_url": "Blocked untrusted update download URL for your security.\nPlease download manually from https://xiexievpn.com.",
+        "update_missing_sha256": "Update manifest is missing a valid SHA-256 checksum. Automatic update was blocked for security.",
+        "update_sha256_mismatch": "Downloaded update failed SHA-256 verification and was deleted.",
+        "version_label": "Version",
+    }
+    for k, v in default_msgs.items():
+        if k not in msgs:
+            msgs[k] = v
     lang_data["messages"] = msgs
 
 def get_text(key): return lang_data.get(key, key)
@@ -562,6 +630,99 @@ def compare_versions(v1, v2):
     except Exception:
         return 0
 
+def is_allowed_update_url(url):
+    """Strictly validate update URLs against the trusted HTTPS domain/prefix allowlist."""
+    if not isinstance(url, str) or not url:
+        return False
+    if url != url.strip():
+        return False
+    if "\\" in url or any(ord(ch) <= 32 or ord(ch) == 127 for ch in url):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except Exception:
+        return False
+
+    if parsed.scheme.lower() != "https":
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    if port not in (None, 443):
+        return False
+
+    host = (parsed.hostname or "").lower()
+    if not host or host.endswith("."):
+        return False
+
+    raw_path = parsed.path or ""
+    if not raw_path.startswith("/") or len(raw_path) <= 1:
+        return False
+    unquoted_path = urllib.parse.unquote(raw_path)
+    if "\\" in unquoted_path or any(ord(ch) <= 31 or ord(ch) == 127 for ch in unquoted_path):
+        return False
+
+    raw_segments = [seg for seg in raw_path.split("/") if seg]
+    decoded_segments = [seg for seg in unquoted_path.split("/") if seg]
+    if any(seg in (".", "..") for seg in raw_segments) or any(seg in (".", "..") for seg in decoded_segments):
+        return False
+
+    if host in ALLOWED_UPDATE_HOSTS:
+        return True
+    if host == "github.com":
+        return (
+            len(raw_segments) >= 2
+            and len(decoded_segments) >= 2
+            and raw_segments[0].lower() == ALLOWED_GITHUB_OWNER
+            and decoded_segments[0].lower() == ALLOWED_GITHUB_OWNER
+        )
+    return False
+
+
+def resolve_allowed_redirect(current_url, location):
+    """Resolve an HTTP redirect Location header and verify it stays within the allowlist."""
+    if not isinstance(location, str) or not location.strip():
+        return None
+    next_url = urllib.parse.urljoin(current_url, location.strip())
+    if not is_allowed_update_url(next_url):
+        return None
+    return next_url
+
+
+def is_valid_sha256_hex(value):
+    return isinstance(value, str) and bool(SHA256_HEX_RE.fullmatch(value.strip()))
+
+
+def compute_file_sha256(local_path):
+    digest = hashlib.sha256()
+    with open(local_path, "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest().lower()
+
+
+def verify_file_sha256(local_path, expected_sha256):
+    """Verify SHA-256 digest of a downloaded file; fails closed on missing/malformed/mismatched hash."""
+    if not is_valid_sha256_hex(expected_sha256):
+        return False, "missing_or_invalid_sha256", ""
+    if not local_path or not os.path.isfile(local_path):
+        return False, "file_missing", ""
+    try:
+        actual = compute_file_sha256(local_path)
+    except Exception:
+        return False, "read_error", ""
+    expected = expected_sha256.strip().lower()
+    if hmac.compare_digest(actual, expected):
+        return True, "ok", actual
+    return False, "sha256_mismatch", actual
+
+
 def _validate_elf_file(local_path, expected_size=None):
     try:
         if not os.path.exists(local_path):
@@ -569,14 +730,44 @@ def _validate_elf_file(local_path, expected_size=None):
         actual_size = os.path.getsize(local_path)
         if expected_size and actual_size != expected_size:
             return False
-        if actual_size < 1024 * 1024:
+        if actual_size < 64 * 1024:
             return False
         with open(local_path, 'rb') as f:
             return f.read(4) == b'\x7fELF'
     except Exception:
         return False
 
-def download_file(url, local_path, progress_callback=None):
+
+def _resolve_download_url(session, start_url, no_proxy, max_redirects=5):
+    """Follow HTTP redirects manually, enforcing the HTTPS allowlist at every hop."""
+    if not is_allowed_update_url(start_url):
+        return None
+    current_url = start_url
+    for _ in range(max_redirects):
+        with session.get(
+            current_url,
+            headers={"Range": "bytes=0-0", "Accept-Encoding": "identity"},
+            stream=True,
+            timeout=(8, 15),
+            proxies=no_proxy,
+            allow_redirects=False
+        ) as resp:
+            if resp.status_code in (301, 302, 303, 307, 308):
+                next_url = resolve_allowed_redirect(current_url, resp.headers.get("Location"))
+                if not next_url:
+                    return None
+                current_url = next_url
+                continue
+            return current_url
+    return None
+
+
+def download_file(url, local_path, progress_callback=None, expected_sha256=None):
+    if not is_allowed_update_url(url):
+        return False
+    if expected_sha256 is not None and not is_valid_sha256_hex(expected_sha256):
+        return False
+
     no_proxy = {"http": None, "https": None}
     chunk_span = 2 * 1024 * 1024
     read_block = 65536
@@ -586,18 +777,40 @@ def download_file(url, local_path, progress_callback=None):
     session.trust_env = False
     adapter = HTTPAdapter(pool_connections=8, pool_maxsize=8)
     session.mount("https://", adapter)
-    session.mount("http://", adapter)
+
+    def _cleanup_partial():
+        try:
+            if os.path.exists(local_path):
+                os.remove(local_path)
+        except Exception:
+            pass
+
+    def _post_verify(expected_size=None):
+        if not _validate_elf_file(local_path, expected_size=expected_size):
+            _cleanup_partial()
+            return False
+        if expected_sha256 is not None:
+            ok_hash, _, _ = verify_file_sha256(local_path, expected_sha256)
+            if not ok_hash:
+                _cleanup_partial()
+                return False
+        return True
 
     try:
+        resolved_url = _resolve_download_url(session, url, no_proxy)
+        if not resolved_url or not is_allowed_update_url(resolved_url):
+            return False
+
         total_size = 0
         supports_range = False
         try:
             with session.get(
-                url,
+                resolved_url,
                 headers={"Range": "bytes=0-0", "Accept-Encoding": "identity"},
                 stream=True,
                 timeout=(8, 15),
-                proxies=no_proxy
+                proxies=no_proxy,
+                allow_redirects=False
             ) as probe:
                 if probe.status_code == 206:
                     cr = probe.headers.get("Content-Range", "")
@@ -634,14 +847,15 @@ def download_file(url, local_path, progress_callback=None):
                             buf = bytearray()
                             try:
                                 with session.get(
-                                    url,
+                                    resolved_url,
                                     headers={
                                         "Range": f"bytes={start}-{end}",
                                         "Accept-Encoding": "identity"
                                     },
                                     stream=True,
                                     timeout=(8, 25),
-                                    proxies=no_proxy
+                                    proxies=no_proxy,
+                                    allow_redirects=False
                                 ) as resp:
                                     if resp.status_code != 206:
                                         raise RuntimeError(f"HTTP {resp.status_code}")
@@ -681,25 +895,22 @@ def download_file(url, local_path, progress_callback=None):
                         for fut in futures:
                             fut.result()
 
-                if _validate_elf_file(local_path, total_size):
+                if _post_verify(expected_size=total_size):
                     return True
             except Exception:
-                try:
-                    if os.path.exists(local_path):
-                        os.remove(local_path)
-                except Exception:
-                    pass
+                _cleanup_partial()
 
         for attempt in range(2):
             try:
                 if progress_callback:
                     progress_callback(0, 0)
                 with session.get(
-                    url,
+                    resolved_url,
                     headers={"Accept-Encoding": "identity"},
                     stream=True,
                     timeout=(10, 30),
-                    proxies=no_proxy
+                    proxies=no_proxy,
+                    allow_redirects=False
                 ) as response:
                     response.raise_for_status()
                     expected_len = int(response.headers.get("Content-Length") or 0)
@@ -712,62 +923,136 @@ def download_file(url, local_path, progress_callback=None):
                             cur_dl += len(chunk)
                             if progress_callback:
                                 progress_callback(cur_dl, expected_len)
-                if _validate_elf_file(local_path, expected_len if expected_len > 0 else None):
+                if _post_verify(expected_size=expected_len if expected_len > 0 else None):
                     return True
             except Exception:
-                try:
-                    if os.path.exists(local_path):
-                        os.remove(local_path)
-                except Exception:
-                    pass
+                _cleanup_partial()
                 if attempt == 0:
                     time.sleep(1)
         return False
     finally:
         session.close()
 
-def update_checker():
-    """检查更新并执行强制覆盖更新"""
+
+def _exit_for_mandatory_update():
+    try:
+        cleanup_proxy_silent(final=True)
+    except Exception:
+        pass
+    try:
+        if window is not None:
+            window.destroy()
+    except Exception:
+        pass
+    sys.exit(0)
+
+
+def check_for_updates():
     session = requests.Session()
     session.trust_env = False
     try:
         no_proxy = {"http": None, "https": None}
-        r = session.get("https://xiexievpn.com/cn/linux/version.json", proxies=no_proxy, timeout=5)
-        if r.status_code == 200:
-            info = r.json()
-            latest = info.get("version", "0.0.0")
-            notes = info.get("releaseNotes", "")
-            download_url = info.get("downloadUrl") or "https://xiexievpn.com/cn/linux/xiexievpn_linux"
-            if compare_versions(latest, CURRENT_VERSION) > 0:
-                def _do_force_update():
-                    if is_updating:
-                        return
-                    notes_str = f"\n\n{notes}" if notes else ""
-                    messagebox.showinfo(
-                        get_message("update_required"),
-                        f"{get_message('force_update_msg')}\n\nv{latest}{notes_str}"
-                    )
-                    perform_update(download_url)
-
-                if window:
-                    window.after(0, _do_force_update)
-                else:
-                    _do_force_update()
+        lang_dir = "cn" if get_system_language() == "zh" else "en"
+        for check_url in (
+            f"https://xiexievpn.com/{lang_dir}/linux/version.json",
+            "https://xiexievpn.com/cn/linux/version.json",
+        ):
+            if not is_allowed_update_url(check_url):
+                continue
+            try:
+                response = session.get(check_url, proxies=no_proxy, timeout=5, allow_redirects=False)
+                if response.status_code == 200:
+                    update_info = response.json()
+                    latest_version = update_info.get("version", "0.0.0")
+                    min_version = update_info.get("minVersion", "0.0.0")
+                    if compare_versions(CURRENT_VERSION, latest_version) < 0:
+                        if compare_versions(CURRENT_VERSION, min_version) < 0:
+                            update_info["updateType"] = "force"
+                        return update_info
+                    return None
+            except Exception:
+                continue
     except Exception:
         pass
     finally:
         session.close()
+    return None
 
-def perform_update(download_url=None):
+
+def show_update_dialog(update_info):
+    global is_updating
+    if is_updating or not isinstance(update_info, dict):
+        return
+    update_type = update_info.get("updateType", "optional")
+    is_force = (update_type == "force")
+    version = update_info.get("version", "")
+    notes = update_info.get("releaseNotes", "")
+    download_url = (update_info.get("downloadUrl") or "").strip()
+    # Fail closed: version.json MUST provide a valid 64-char hex SHA-256 matching xiexievpn_linux.
+    expected_sha256 = (update_info.get("sha256") or "").strip()
+
+    if not is_allowed_update_url(download_url):
+        messagebox.showerror(get_text("app_title"), get_message("update_blocked_url"))
+        if is_force:
+            _exit_for_mandatory_update()
+        return
+
+    if not is_valid_sha256_hex(expected_sha256):
+        messagebox.showerror(get_text("app_title"), get_message("update_missing_sha256"))
+        if is_force:
+            _exit_for_mandatory_update()
+        return
+
+    host = (urllib.parse.urlsplit(download_url).hostname or "").lower()
+    title = get_message("update_required") if is_force else get_message("update_available")
+    prompt_header = get_message("force_update_msg") if is_force else get_message("optional_update_msg")
+    body = (
+        f"{prompt_header}\n\n"
+        f"{get_message('version_label')}: {version}\n"
+        f"Source: {host}\n"
+        f"SHA-256: {expected_sha256[:16].lower()}...\n\n"
+        f"{notes}"
+    )
+    if messagebox.askyesno(title, body):
+        perform_update(download_url, expected_sha256, is_force=is_force)
+    elif is_force:
+        _exit_for_mandatory_update()
+
+
+def update_checker():
+    """后台检查更新并调度主线程展示安全校验更新弹窗"""
+    update_info = check_for_updates()
+    if update_info:
+        if window:
+            window.after(0, lambda info=update_info: show_update_dialog(info))
+        else:
+            show_update_dialog(update_info)
+
+
+def perform_update(download_url, expected_sha256, is_force=False):
     global is_updating, lock_file_handle
     if is_updating:
         return
+    if not is_allowed_update_url(download_url):
+        if messagebox is not None:
+            messagebox.showerror(get_text("app_title"), get_message("update_blocked_url"))
+        if is_force:
+            _exit_for_mandatory_update()
+        return
+    if not is_valid_sha256_hex(expected_sha256):
+        if messagebox is not None:
+            messagebox.showerror(get_text("app_title"), get_message("update_missing_sha256"))
+        if is_force:
+            _exit_for_mandatory_update()
+        return
     if not getattr(sys, 'frozen', False):
-        messagebox.showinfo("Update", "Development mode: skipping binary self-overwrite.")
+        if messagebox is not None:
+            messagebox.showinfo("Update", "Development mode: skipping binary self-overwrite.")
         return
 
     is_updating = True
-    target_url = download_url or "https://xiexievpn.com/cn/linux/xiexievpn_linux"
+    target_url = download_url.strip()
+    expected_hash = expected_sha256.strip().lower()
     current_exe = os.path.realpath(sys.executable)
     exe_dir = os.path.dirname(current_exe)
     same_dir_writable = os.access(exe_dir, os.W_OK)
@@ -816,7 +1101,12 @@ def perform_update(download_url=None):
 
         def worker():
             try:
-                state["ok"] = download_file(target_url, stage_path, progress_callback=on_progress)
+                state["ok"] = download_file(
+                    target_url,
+                    stage_path,
+                    progress_callback=on_progress,
+                    expected_sha256=expected_hash
+                )
             except Exception:
                 state["ok"] = False
             finally:
@@ -838,7 +1128,24 @@ def perform_update(download_url=None):
                         os.remove(stage_path)
                 except Exception:
                     pass
-                messagebox.showerror("Error", get_message("download_failed"))
+                messagebox.showerror(get_text("app_title"), get_message("download_failed"))
+                if is_force:
+                    _exit_for_mandatory_update()
+                return
+
+            # Defense-in-depth SHA-256 verification right before binary replacement and execv.
+            verified_ok, reason, _ = verify_file_sha256(stage_path, expected_hash)
+            if not verified_ok:
+                is_updating = False
+                try:
+                    if os.path.exists(stage_path):
+                        os.remove(stage_path)
+                except Exception:
+                    pass
+                err_key = "update_sha256_mismatch" if reason == "sha256_mismatch" else "download_failed"
+                messagebox.showerror(get_text("app_title"), get_message(err_key))
+                if is_force:
+                    _exit_for_mandatory_update()
                 return
 
             try:
@@ -870,8 +1177,7 @@ def perform_update(download_url=None):
                 else:
                     os.environ.pop("LD_LIBRARY_PATH", None)
 
-                lang_env = os.environ.get('LANG', 'en_US')
-                done_msg = "更新已完成，点击确定后自动重启为最新版本。" if ('zh_CN' in lang_env or 'zh_SG' in lang_env) else "Update complete! Restarting..."
+                done_msg = "更新已完成，点击确定后自动重启为最新版本。" if get_system_language() == 'zh' else "Update complete! Restarting..."
                 messagebox.showinfo(get_text("app_title"), done_msg)
                 os.execv(current_exe, [current_exe] + sys.argv[1:])
             except Exception as ex:
@@ -882,6 +1188,8 @@ def perform_update(download_url=None):
                 except Exception:
                     pass
                 messagebox.showerror("Update Error", str(ex))
+                if is_force:
+                    _exit_for_mandatory_update()
 
         def poll_progress():
             dl = state["downloaded"]
@@ -908,7 +1216,14 @@ def perform_update(download_url=None):
         download_window.after(150, poll_progress)
     except Exception as e:
         is_updating = False
+        try:
+            if os.path.exists(stage_path):
+                os.remove(stage_path)
+        except Exception:
+            pass
         messagebox.showerror("Update Error", str(e))
+        if is_force:
+            _exit_for_mandatory_update()
 
 # ================= 核心：多协议测速与配置生成引擎 =================
 
