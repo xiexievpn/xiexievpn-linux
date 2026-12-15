@@ -195,7 +195,7 @@ def auto_demotion():
     os.execvp(su_argv[0], su_argv)
 
 # ================= 配置与常量 =================
-CURRENT_VERSION = "2.1.5" 
+CURRENT_VERSION = "2.1.6" 
 APP_NAME = "xiexievpn"
 SUB_DOMAIN = "sub.xiexievpn.com"
 API_ENDPOINTS = [
@@ -292,13 +292,11 @@ def load_language():
         "degrading": "Network blocked, smart fallback...",
         "update_available": "Update Available",
         "update_required": "Update Required",
-        "force_update_msg": "An important update is required to continue.\nClick Yes to download, verify, and install now, or No to exit.",
-        "optional_update_msg": "A new version is available. Download and verify it now?",
-        "updating": "Downloading and verifying update...",
-        "download_failed": "Update download or integrity check failed",
-        "update_blocked_url": "Blocked untrusted update download URL for your security.\nPlease download manually from https://xiexievpn.com.",
-        "update_missing_sha256": "Update manifest is missing a valid SHA-256 checksum. Automatic update was blocked for security.",
-        "update_sha256_mismatch": "Downloaded update failed SHA-256 verification and was deleted.",
+        "force_update_msg": "You must update to the latest version to continue.\nClick Yes to download now, or No to exit.",
+        "optional_update_msg": "A new version is available. Update now?",
+        "updating": "Updating...",
+        "download_failed": "Download failed",
+        "update_blocked_url": "Untrusted update download URL. Please download manually from https://xiexievpn.com.",
         "version_label": "Version",
     }
     for k, v in default_msgs.items():
@@ -988,8 +986,8 @@ def show_update_dialog(update_info):
     version = update_info.get("version", "")
     notes = update_info.get("releaseNotes", "")
     download_url = (update_info.get("downloadUrl") or "").strip()
-    # Fail closed: version.json MUST provide a valid 64-char hex SHA-256 matching xiexievpn_linux.
-    expected_sha256 = (update_info.get("sha256") or "").strip()
+    # Silently verify SHA-256 when provided in version.json, without failing if absent.
+    expected_sha256 = (update_info.get("sha256") or "").strip() or None
 
     if not is_allowed_update_url(download_url):
         messagebox.showerror(get_text("app_title"), get_message("update_blocked_url"))
@@ -997,30 +995,17 @@ def show_update_dialog(update_info):
             _exit_for_mandatory_update()
         return
 
-    if not is_valid_sha256_hex(expected_sha256):
-        messagebox.showerror(get_text("app_title"), get_message("update_missing_sha256"))
-        if is_force:
-            _exit_for_mandatory_update()
-        return
-
-    host = (urllib.parse.urlsplit(download_url).hostname or "").lower()
     title = get_message("update_required") if is_force else get_message("update_available")
     prompt_header = get_message("force_update_msg") if is_force else get_message("optional_update_msg")
-    body = (
-        f"{prompt_header}\n\n"
-        f"{get_message('version_label')}: {version}\n"
-        f"Source: {host}\n"
-        f"SHA-256: {expected_sha256[:16].lower()}...\n\n"
-        f"{notes}"
-    )
+    body = f"{prompt_header}\n\n{version}\n\n{notes}" if notes else f"{prompt_header}\n\n{version}"
     if messagebox.askyesno(title, body):
-        perform_update(download_url, expected_sha256, is_force=is_force)
+        perform_update(download_url, expected_sha256=expected_sha256, is_force=is_force)
     elif is_force:
         _exit_for_mandatory_update()
 
 
 def update_checker():
-    """后台检查更新并调度主线程展示安全校验更新弹窗"""
+    """后台检查更新并调度主线程展示更新弹窗"""
     update_info = check_for_updates()
     if update_info:
         if window:
@@ -1029,7 +1014,7 @@ def update_checker():
             show_update_dialog(update_info)
 
 
-def perform_update(download_url, expected_sha256, is_force=False):
+def perform_update(download_url, expected_sha256=None, is_force=False):
     global is_updating, lock_file_handle
     if is_updating:
         return
@@ -1039,9 +1024,11 @@ def perform_update(download_url, expected_sha256, is_force=False):
         if is_force:
             _exit_for_mandatory_update()
         return
-    if not is_valid_sha256_hex(expected_sha256):
+
+    raw_hash = expected_sha256.strip().lower() if isinstance(expected_sha256, str) and expected_sha256.strip() else None
+    if raw_hash is not None and not is_valid_sha256_hex(raw_hash):
         if messagebox is not None:
-            messagebox.showerror(get_text("app_title"), get_message("update_missing_sha256"))
+            messagebox.showerror(get_text("app_title"), get_message("download_failed"))
         if is_force:
             _exit_for_mandatory_update()
         return
@@ -1052,7 +1039,7 @@ def perform_update(download_url, expected_sha256, is_force=False):
 
     is_updating = True
     target_url = download_url.strip()
-    expected_hash = expected_sha256.strip().lower()
+    expected_hash = raw_hash
     current_exe = os.path.realpath(sys.executable)
     exe_dir = os.path.dirname(current_exe)
     same_dir_writable = os.access(exe_dir, os.W_OK)
@@ -1133,20 +1120,20 @@ def perform_update(download_url, expected_sha256, is_force=False):
                     _exit_for_mandatory_update()
                 return
 
-            # Defense-in-depth SHA-256 verification right before binary replacement and execv.
-            verified_ok, reason, _ = verify_file_sha256(stage_path, expected_hash)
-            if not verified_ok:
-                is_updating = False
-                try:
-                    if os.path.exists(stage_path):
-                        os.remove(stage_path)
-                except Exception:
-                    pass
-                err_key = "update_sha256_mismatch" if reason == "sha256_mismatch" else "download_failed"
-                messagebox.showerror(get_text("app_title"), get_message(err_key))
-                if is_force:
-                    _exit_for_mandatory_update()
-                return
+            # Silently verify SHA-256 right before binary replacement when provided by version.json.
+            if expected_hash is not None:
+                verified_ok, _, _ = verify_file_sha256(stage_path, expected_hash)
+                if not verified_ok:
+                    is_updating = False
+                    try:
+                        if os.path.exists(stage_path):
+                            os.remove(stage_path)
+                    except Exception:
+                        pass
+                    messagebox.showerror(get_text("app_title"), get_message("download_failed"))
+                    if is_force:
+                        _exit_for_mandatory_update()
+                    return
 
             try:
                 os.chmod(stage_path, 0o755)
