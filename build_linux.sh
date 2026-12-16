@@ -58,11 +58,17 @@ download_verified() {
 # 1. 创建并激活虚拟环境（仅在虚拟环境或 pyinstaller 缺失时安装系统与 Python 依赖）
 VENV_DIR="$SCRIPT_DIR/.venv"
 if [ ! -x "$VENV_DIR/bin/pyinstaller" ]; then
-    echo "安装系统依赖..."
-    if [ "$(id -u)" -eq 0 ]; then
-        DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y python3-venv python3-tk python3-pil python3-pil.imagetk python3-full unzip curl
+    if python3 -c "import tkinter, venv; from PIL import ImageTk" >/dev/null 2>&1 \
+        && command -v unzip >/dev/null 2>&1 \
+        && (command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1); then
+        echo "检测到系统依赖已就绪，跳过 apt-get 安装..."
     else
-        sudo DEBIAN_FRONTEND=noninteractive apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y python3-venv python3-tk python3-pil python3-pil.imagetk python3-full unzip curl
+        echo "安装系统依赖..."
+        if [ "$(id -u)" -eq 0 ]; then
+            DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y python3-venv python3-tk python3-pil python3-pil.imagetk unzip curl
+        else
+            sudo DEBIAN_FRONTEND=noninteractive apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y python3-venv python3-tk python3-pil python3-pil.imagetk unzip curl
+        fi
     fi
 
     if [ ! -d "$VENV_DIR" ]; then

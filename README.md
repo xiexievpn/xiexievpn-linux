@@ -6,7 +6,7 @@ Build steps on Ubuntu/Debian:
 
 1. Install dependencies:
 
-sudo apt install python3-tk python3-venv python3-pil.imagetk
+sudo apt install python3-tk python3-venv python3-pil.imagetk curl unzip
 
 2. In the source code directory, run:
 
