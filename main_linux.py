@@ -195,7 +195,7 @@ def auto_demotion():
     os.execvp(su_argv[0], su_argv)
 
 # ================= 配置与常量 =================
-CURRENT_VERSION = "2.1.6" 
+CURRENT_VERSION = "2.1.7" 
 APP_NAME = "xiexievpn"
 SUB_DOMAIN = "sub.xiexievpn.com"
 API_ENDPOINTS = [
@@ -1441,16 +1441,45 @@ def write_hy2_config(url_string):
         print(f"HY2 Config Error: {e}")
         return False
 
-def parse_and_write_config_async(links_text, callback=None, force_restart=False):
+def get_single_vless_link(links_text):
+    normalized = links_text or ""
+    if "://" not in normalized:
+        try:
+            normalized = safe_b64decode(normalized)
+        except Exception:
+            pass
+    links = [
+        line.strip()
+        for line in normalized.strip().splitlines()
+        if line.strip().startswith(("vless://", "hysteria2://", "hy2://"))
+    ]
+    if len(links) == 1 and links[0].startswith("vless://"):
+        return links[0]
+    return None
+
+def is_linux_proxy_core_healthy():
+    if proxy_process is None or proxy_process.poll() is not None:
+        return False
+    try:
+        with socket.create_connection(("127.0.0.1", 1080), timeout=0.5):
+            return True
+    except Exception:
+        return False
+
+def parse_and_write_config_async(links_text, callback=None, skip_speed_test=False, force_restart=False):
     """异步测速 + 写入最优节点配置（线程安全，所有 UI 操作通过 window.after）"""
     global current_protocol, config_ready, pending_autostart
     
-    if protocol_label and window:
+    if not skip_speed_test and protocol_label and window:
         window.after(0, lambda: protocol_label.config(text=get_message("speed_testing"), fg="orange"))
         
     def task():
         global current_protocol, config_ready, pending_autostart, current_node_url, current_region
-        best_node = speed_test_nodes(links_text)
+        if skip_speed_test:
+            single_vless = get_single_vless_link(links_text)
+            best_node = {"protocol": "vless", "url": single_vless, "ping": float('inf')} if single_vless else None
+        else:
+            best_node = speed_test_nodes(links_text)
         if not best_node:
             if protocol_label and window:
                 window.after(0, lambda: protocol_label.config(text=get_message("speed_test_failed"), fg="red"))
@@ -1465,6 +1494,16 @@ def parse_and_write_config_async(links_text, callback=None, force_restart=False)
                 current_region = selected_region
                 if window:
                     window.after(0, lambda r=selected_region: update_region_display(r))
+            if callback and window:
+                window.after(0, lambda: callback(True))
+            return
+
+        if force_restart and best_node["url"] == current_node_url and config_ready and proxy_state == 1 and is_linux_proxy_core_healthy():
+            if protocol_label and window:
+                def _restore_label():
+                    p_text = "VLESS ⚡" if current_protocol == "vless" else "HY2 🚀"
+                    protocol_label.config(text=f"{get_text('protocol_label')}: {p_text}", fg="green")
+                window.after(0, _restore_label)
             if callback and window:
                 window.after(0, lambda: callback(True))
             return
@@ -1645,16 +1684,21 @@ def fetch_subscription(uuid, from_watchdog=False):
             pass
             
         if links_text:
-            if from_watchdog:
-                if region_changed:
-                    penalized_protocol = None
-                    penalty_until = 0
-                else:
-                    penalized_protocol = current_protocol
-                    penalty_until = time.time() + 300  # 惩罚 5 分钟
-                    if protocol_label and window:
-                        window.after(0, lambda: protocol_label.config(text=get_message("degrading"), fg="red"))
-            parse_and_write_config_async(links_text, force_restart=from_watchdog)
+            if from_watchdog and get_single_vless_link(links_text):
+                penalized_protocol = None
+                penalty_until = 0
+                parse_and_write_config_async(links_text, skip_speed_test=True, force_restart=True)
+            else:
+                if from_watchdog:
+                    if region_changed:
+                        penalized_protocol = None
+                        penalty_until = 0
+                    else:
+                        penalized_protocol = current_protocol
+                        penalty_until = time.time() + 300  # 惩罚 5 分钟
+                        if protocol_label and window:
+                            window.after(0, lambda: protocol_label.config(text=get_message("degrading"), fg="red"))
+                parse_and_write_config_async(links_text, force_restart=from_watchdog)
         else:
             # 都失败了，继续轮询
             if window:
@@ -1664,43 +1708,70 @@ def fetch_subscription(uuid, from_watchdog=False):
 
 # ================= 自愈机制 (Watchdog) =================
 
-def connection_watchdog(uuid):
-    """带协议惩罚降级的连接看门狗（极速复查版）"""
-    global penalized_protocol, penalty_until
-    while True:
-        time.sleep(10)
-        if proxy_state == 1:
-            # 1. 检查代理是否通
-            try:
-                proxies = {'http': 'http://127.0.0.1:1080', 'https': 'http://127.0.0.1:1080'}
-                with create_direct_session() as session:
-                    if session.get("http://cp.cloudflare.com/generate_204", proxies=proxies, timeout=5).status_code == 204:
-                        continue
-            except Exception:
-                pass
-            
-            # 不再死等累计 fail_count，立即 1.5 秒快速复查
-            time.sleep(1.5)
-            try:
-                proxies = {'http': 'http://127.0.0.1:1080', 'https': 'http://127.0.0.1:1080'}
-                with create_direct_session() as session:
-                    if session.get("http://cp.cloudflare.com/generate_204", proxies=proxies, timeout=5).status_code == 204:
-                        continue
-            except Exception:
-                pass
-            
-            # 确认断线，检查本地网络
-            try:
-                with create_direct_session() as session:
-                    session.get("https://www.baidu.com", proxies={"http": None, "https": None}, timeout=5)
-                # 本地有网，代理挂了
-                print("Watchdog: Proxy down, refreshing config...")
+PROXY_PROBE_URLS = (
+    "http://cp.cloudflare.com/generate_204",
+    "http://www.gstatic.com/generate_204",
+)
+DIRECT_PROBE_URLS = (
+    "http://connect.rom.miui.com/generate_204",
+    "https://www.baidu.com",
+)
+WATCHDOG_FAIL_THRESHOLD = 4
 
-                # 由 fetch_subscription 根据“是否换区”决定是否惩罚当前协议
-                fetch_subscription(uuid, from_watchdog=True)
-                time.sleep(15)  # 正在降级换线，暂停监控 15 秒
-            except Exception:
-                pass
+def check_proxy_connectivity():
+    proxies = {'http': 'http://127.0.0.1:1080', 'https': 'http://127.0.0.1:1080'}
+    try:
+        with create_direct_session() as session:
+            for probe_url in PROXY_PROBE_URLS:
+                try:
+                    if session.get(probe_url, proxies=proxies, timeout=5).status_code == 204:
+                        return True
+                except Exception:
+                    continue
+        return False
+    except Exception:
+        return False
+
+def check_direct_connectivity():
+    no_proxy = {"http": None, "https": None}
+    try:
+        with create_direct_session() as session:
+            for probe_url in DIRECT_PROBE_URLS:
+                try:
+                    resp = session.get(probe_url, proxies=no_proxy, timeout=4, allow_redirects=False)
+                    if 200 <= resp.status_code < 500:
+                        return True
+                except Exception:
+                    continue
+        return False
+    except Exception:
+        return False
+
+def connection_watchdog(uuid):
+    """带协议惩罚降级的连接看门狗（防瞬时抖动误杀版）"""
+    global penalized_protocol, penalty_until
+    fail_count = 0
+    while True:
+        time.sleep(10 if fail_count == 0 else 8)
+        if proxy_state != 1:
+            fail_count = 0
+            continue
+
+        if check_proxy_connectivity():
+            fail_count = 0
+            continue
+
+        fail_count += 1
+        if fail_count < WATCHDOG_FAIL_THRESHOLD:
+            continue
+
+        fail_count = 0
+        if not check_direct_connectivity():
+            continue
+
+        print("Watchdog: Proxy down, refreshing config...")
+        fetch_subscription(uuid, from_watchdog=True)
+        time.sleep(15)  # 正在降级换线，暂停监控 15 秒
 
 # ================= UI 功能 =================
 
